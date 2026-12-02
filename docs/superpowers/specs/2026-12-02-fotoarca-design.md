@@ -4,7 +4,7 @@ Fecha: 2026-12-02 · Estado: borrador para aprobación
 
 ## 1. Intención
 
-El usuario va a formatear **una partición** de un disco que tiene varias. Antes de hacerlo quiere poner a salvo sus fotos (y, en general, sus archivos personales) moviéndolos a las otras particiones del mismo disco. Tiene **poco espacio libre**, así que la herramienta debe aprovecharlo bien y evitar guardar duplicados.
+El usuario va a formatear **una partición** de un disco que tiene varias. Antes de hacerlo quiere poner a salvo sus archivos personales —en especial fotos y videos, pero también documentos u otros tipos que elija— moviéndolos a las otras particiones del mismo disco. Tiene **poco espacio libre**, así que la herramienta debe aprovecharlo bien y evitar guardar duplicados.
 
 Lo más importante es **no perder nada**: ni archivos ni metadata. Eso incluye el EXIF (fecha de captura, cámara, GPS) y las fechas del sistema de archivos (creación y modificación). El proceso debe poder pausarse y retomarse, y el usuario debe poder supervisarlo con facilidad desde un dashboard web.
 
@@ -12,7 +12,8 @@ Lo más importante es **no perder nada**: ni archivos ni metadata. Eso incluye e
 
 **Objetivos**
 - Inventariar todo el contenido de las particiones elegidas en modo de solo lectura.
-- Identificar imágenes y videos por extensión, formato real, tamaño, fechas, resolución y metadata.
+- Permitir **elegir qué categorías de archivo** se identifican, se analizan y se mueven (por ejemplo, solo fotos, solo videos, solo documentos o una combinación).
+- Identificar los archivos de cada categoría y, en imágenes y videos, analizarlos por extensión, formato real, tamaño, fechas, resolución y metadata.
 - Detectar duplicados exactos y proponer qué copia conservar.
 - Proponer una reorganización (por año/mes, por lugar o conservando la estructura) y simularla sin tocar nada (dry run).
 - Calcular el espacio libre por partición y cuánto se liberaría o consumiría con el plan.
@@ -79,7 +80,24 @@ Un archivo `fotoarca.yaml` por sesión de trabajo:
 - particiones de destino, con un **margen mínimo de espacio libre** (por ejemplo, 5 % o X GB);
 - exclusiones (patrones glob y carpetas). Por defecto: `Windows`, `Program Files*`, `ProgramData`, `$Recycle.Bin`, `System Volume Information`, temporales, cachés de navegadores y `node_modules`. `AppData` queda excluido por defecto, salvo las carpetas de medios conocidas (WhatsApp Desktop, Telegram);
 - plantilla de organización (ver 5.6);
-- tipos de archivo considerados "medios" (imágenes, RAW, videos) y si se incluyen otros archivos personales.
+- **categorías activas** de la sesión (ver 5.1.1).
+
+#### 5.1.1 Categorías de archivo
+Cada archivo del inventario se clasifica en una categoría según su tipo real (firma) y su extensión. El catálogo es editable en la configuración:
+
+| Categoría | Ejemplos | Análisis específico |
+|---|---|---|
+| Fotos | jpg, jpeg, png, heic, webp, gif, tiff | EXIF, GPS, dimensiones |
+| RAW | dng, cr2, cr3, nef, arw, orf, rw2 | EXIF, GPS |
+| Videos | mp4, mov, avi, mkv, 3gp, m4v | fecha de captura, duración, GPS |
+| Documentos | pdf, docx, doc, xlsx, xls, pptx, odt, txt, md, csv | propiedades del documento cuando existan (autor, fecha) |
+| Música | mp3, flac, m4a, wav, ogg | etiquetas (artista, álbum, año) |
+| Comprimidos | zip, rar, 7z, tar, gz | — |
+| Otros | todo lo demás | — |
+
+- El **escaneo siempre inventaría todo** (es barato: solo nombre, tamaño, fechas y tipo), para que el dashboard muestre la distribución completa del espacio.
+- Las **categorías activas** de la sesión deciden qué se analiza a fondo (metadata y hashes), qué entra en la detección de duplicados y qué se incluye en el plan. Se pueden cambiar desde el dashboard o en el YAML; al activar una categoría nueva solo se analiza lo que falta.
+- Cada categoría tiene su **plantilla de organización por defecto**: Fotos, RAW y Videos → `{año}/{año}-{mes}` según la fecha de captura; Documentos, Música, Comprimidos y Otros → `conservar estructura`. El usuario puede cambiarla por categoría.
 
 ### 5.2 Escáner (solo lectura)
 - Recorre con `os.scandir`, de forma iterativa, con una **cola de carpetas persistida** en SQLite (`pendiente / hecha / error`). Ese es su checkpoint: al reanudar, sigue con las carpetas pendientes.
@@ -98,6 +116,7 @@ Un archivo `fotoarca.yaml` por sesión de trabajo:
 Los archivos que van juntos se tratan como una unidad y se mueven juntos: RAW+JPG con el mismo nombre, Live Photos (HEIC/JPG + MOV), sidecars (`.xmp`, `.aae`, `.thm`) y JSON de Google Takeout.
 
 ### 5.5 Duplicados
+- Se aplica a **todas las categorías activas** (no solo a imágenes).
 - **Exactos**, en tres pasos de menor a mayor costo: mismo tamaño → hash parcial (primeros y últimos 64 KB) → hash completo (BLAKE3). Solo se calcula el hash completo de los candidatos.
 - **Qué copia conservar:** la que tenga más metadata (EXIF/GPS) y la fecha de captura más antigua. Si empatan, se prefiere la que está en la partición que se conserva y la ruta más "humana" (no `Downloads`, no `temp`). El usuario puede cambiar la elección.
 - **Parecidos** (etapa opcional): hash perceptual (`imagehash`, pHash/dHash), solo como sugerencia en el dashboard y nunca con acción automática.
@@ -106,10 +125,11 @@ Los archivos que van juntos se tratan como una unidad y se mueven juntos: RAW+JP
 - Genera un **plan**: una lista de operaciones `{grupo, origen, destino, acción, motivo, bytes}`.
   - Acciones: `mover`, `cuarentena` (duplicado), `conservar` (ya está bien), `omitir` (excluido, en uso o solo en la nube).
 - Ofrece varias **plantillas de destino**:
-  - `{año}/{año}-{mes}` (por defecto para fotos);
+  - `{año}/{año}-{mes}` (por defecto para fotos, RAW y videos; en categorías sin fecha de captura se usa la fecha de modificación);
   - `{año}/{año}-{mes} {lugar}` (lugar obtenido del GPS con `reverse_geocoder`);
-  - `conservar estructura` (replica la ruta original bajo una carpeta raíz);
-  - `por tipo` (`Fotos/`, `Videos/`, `RAW/`).
+  - `conservar estructura` (replica la ruta original bajo una carpeta raíz; por defecto para documentos, música, comprimidos y otros);
+  - `por categoría` (`Fotos/`, `Videos/`, `RAW/`, `Documentos/`…), combinable con las anteriores.
+- La plantilla se elige **por categoría**, así que en un mismo plan las fotos pueden quedar por fecha y los documentos con su estructura original.
 - **Colisiones de nombre:** nunca sobrescribe. Si el contenido es idéntico, se trata como duplicado; si es distinto, agrega el sufijo `_1`, `_2`…
 - **Simulación de espacio:** aplica el plan en orden sobre un modelo del espacio libre de cada partición y **divide el plan en lotes** que siempre respetan el margen mínimo. Si el plan no cabe, lo dice claramente y propone qué dejar fuera.
 - El plan se **congela** (se guarda con un ID) y el usuario lo **aprueba** antes de ejecutar. Ejecutar un plan no aprobado no es posible.
@@ -153,6 +173,7 @@ PENDIENTE → COPIANDO → COPIADO → VERIFICADO → ORIGEN_ELIMINADO → HECHO
 - FastAPI + uvicorn escuchando **solo en `127.0.0.1`**, con un token aleatorio en la URL que se abre al arrancar.
 - HTML + JS sin paso de compilación (por ejemplo, un archivo `app.js` con fetch y SSE). Los gráficos se hacen con una librería ligera incluida localmente.
 - **Vistas:**
+  0. **Selector de categorías** (presente en todas las vistas): casillas para activar Fotos, RAW, Videos, Documentos, etc.
   1. **Resumen:** particiones con el espacio usado, el espacio libre y el proyectado tras el plan; total de fotos y videos; duplicados; tarea en curso.
   2. **Explorador:** árbol de carpetas con tamaño y cantidad de medios; filtros por tipo, fecha y partición.
   3. **Distribución:** fotos por año y mes, por tipo, por partición y por cámara; mapa de calor de las carpetas más pesadas.
@@ -187,7 +208,9 @@ PENDIENTE → COPIANDO → COPIADO → VERIFICADO → ORIGEN_ELIMINADO → HECHO
 - BLAKE3 para los hashes y el hashing en tres pasos.
 - La base de datos y el manifiesto se guardan fuera de la partición a evacuar.
 - Duplicados a cuarentena, nunca borrado directo; la purga es explícita.
-- Videos incluidos como "medios", junto con las fotos.
+- Catálogo inicial de categorías y extensiones (tabla 5.1.1), editable.
+- El escaneo inventaría siempre todo; las categorías activas solo limitan el análisis, los duplicados y el plan.
+- Plantilla por defecto: por fecha para fotos, RAW y videos; conservar estructura para el resto.
 - AppData excluido por defecto, salvo las carpetas de medios conocidas.
 
 ## 10. Lo que queda a criterio de quien implemente
